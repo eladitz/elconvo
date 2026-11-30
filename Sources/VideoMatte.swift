@@ -86,6 +86,7 @@ enum VideoMatte {
         let matte = Matte(background: background)
         let report = Converter.report
         let state = PumpState()
+        let cancel = Converter.cancel
 
         // Picture and sound must be pulled together (one reader feeds both), each on its own queue.
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -93,7 +94,7 @@ enum VideoMatte {
             group.enter()
             videoIn.requestMediaDataWhenReady(on: DispatchQueue(label: "elconvo.matte.video")) {
                 while videoIn.isReadyForMoreMediaData {
-                    guard !state.cancelled, let sample = videoOut.copyNextSampleBuffer(),
+                    guard !state.cancelled, cancel?.isCancelled != true, let sample = videoOut.copyNextSampleBuffer(),
                           let frame = CMSampleBufferGetImageBuffer(sample) else {
                         videoIn.markAsFinished()
                         group.leave()
@@ -115,7 +116,7 @@ enum VideoMatte {
                 group.enter()
                 audioIn.requestMediaDataWhenReady(on: DispatchQueue(label: "elconvo.matte.audio")) {
                     while audioIn.isReadyForMoreMediaData {
-                        guard let sample = audioOut.copyNextSampleBuffer() else {
+                        guard cancel?.isCancelled != true, let sample = audioOut.copyNextSampleBuffer() else {
                             audioIn.markAsFinished()
                             group.leave()
                             return
@@ -125,9 +126,10 @@ enum VideoMatte {
                 }
             }
             group.notify(queue: .global()) {
-                if state.cancelled || reader.status == .failed {
+                if cancel?.isCancelled == true || state.cancelled || reader.status == .failed {
                     writer.cancelWriting()
-                    continuation.resume(throwing: reader.error ?? ConvertError("Ran out of memory for video frames."))
+                    continuation.resume(throwing: cancel?.isCancelled == true ? CancellationError()
+                                        : reader.error ?? ConvertError("Ran out of memory for video frames."))
                     return
                 }
                 writer.finishWriting {

@@ -429,10 +429,10 @@ enum Converter {
         func make(_ name: String) -> URL { folder.appendingPathComponent(ext.isEmpty ? name : "\(name).\(ext)") }
         let fm = FileManager.default
         let first = make(base)
-        if first.standardizedFileURL != input?.standardizedFileURL && !fm.fileExists(atPath: first.path) { return first }
+        if first.standardizedFileURL != input?.standardizedFileURL && !fm.fileExists(atPath: first.path) { return cancel?.writing(first) ?? first }
         for n in 1... {
             let candidate = make(n == 1 ? "\(base) converted" : "\(base) converted \(n)")
-            if !fm.fileExists(atPath: candidate.path) { return candidate }
+            if !fm.fileExists(atPath: candidate.path) { return cancel?.writing(candidate) ?? candidate }
         }
         fatalError()
     }
@@ -1114,15 +1114,21 @@ enum Converter {
 
     // MARK: Processes
 
+    /// The Cancel of the job this work belongs to, if it has one.
+    @TaskLocal static var cancel: JobCancel?
+
     static func run(_ path: String, _ args: [String], env: [String: String] = [:], stdout: URL? = nil) async throws {
+        let cancel = cancel   // task-locals don't follow work onto a dispatch queue
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
-                do { try runSync(path, args, env: env, stdout: stdout); cont.resume() } catch { cont.resume(throwing: error) }
+                do { try runSync(path, args, env: env, stdout: stdout, cancel: cancel); cont.resume() } catch { cont.resume(throwing: error) }
             }
         }
     }
 
-    static func runSync(_ path: String, _ args: [String], env: [String: String] = [:], stdout: URL? = nil) throws {
+    static func runSync(_ path: String, _ args: [String], env: [String: String] = [:], stdout: URL? = nil,
+                        cancel: JobCancel? = Converter.cancel) throws {
+        try cancel?.check()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
@@ -1136,8 +1142,11 @@ enum Converter {
             p.standardOutput = FileHandle.nullDevice
         }
         try p.run()
+        let stop = cancel?.onCancel { p.terminate() }
+        defer { stop.map { cancel?.forget($0) } }
         let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
+        try cancel?.check()
         guard p.terminationStatus == 0 else {
             let msg = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             let tool = URL(fileURLWithPath: path).lastPathComponent
@@ -1147,6 +1156,61 @@ enum Converter {
 }
 
 // MARK: - Model
+
+/// What a Cancel button holds. Cancelling stops the processes and exports the job started, and
+/// `removeUnfinished` deletes the files it had begun writing, so a stopped job leaves nothing half-made.
+final class JobCancel: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    private var stoppers: [UUID: () -> Void] = [:]
+    private var outputs: [URL] = []
+
+    var isCancelled: Bool { lock.withLock { stopped } }
+
+    func check() throws { if isCancelled { throw CancellationError() } }
+
+    func cancel() {
+        let stoppers: [() -> Void] = lock.withLock {
+            stopped = true
+            defer { self.stoppers = [:] }
+            return Array(self.stoppers.values)
+        }
+        stoppers.forEach { $0() }
+    }
+
+    /// Calls `stop` on cancel (straight away if that already happened). Forget it once the work is over.
+    func onCancel(_ stop: @escaping () -> Void) -> UUID {
+        let id = UUID()
+        let now: Bool = lock.withLock {
+            if stopped { return true }
+            stoppers[id] = stop
+            return false
+        }
+        if now { stop() }
+        return id
+    }
+
+    func forget(_ id: UUID) { lock.withLock { _ = stoppers.removeValue(forKey: id) } }
+
+    /// Notes an output path the job chose. Nothing was there when it was chosen, so whatever is there later is the job's.
+    func writing(_ url: URL) -> URL {
+        lock.withLock { outputs.append(url) }
+        return url
+    }
+
+    func removeUnfinished(keeping finished: [URL]) {
+        let keep = Set(finished.map(\.standardizedFileURL))
+        let fm = FileManager.default
+        for url in lock.withLock({ outputs }) where !keep.contains(url.standardizedFileURL) {
+            try? fm.removeItem(at: url)
+            // AVFoundation writes beside the target as "<name>.sb-…" and leaves it there when stopped.
+            let dir = url.deletingLastPathComponent(), stem = url.lastPathComponent + ".sb-"
+            for f in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where f.hasPrefix(stem) {
+                try? fm.removeItem(at: dir.appendingPathComponent(f))
+            }
+        }
+    }
+}
 
 @MainActor
 final class Job: ObservableObject, Identifiable {
@@ -1172,6 +1236,10 @@ final class Store: ObservableObject {
     @Published var jobs: [Job] = []
     @Published var options = Options()
     @Published var isConverting = false
+    private var running: JobCancel?
+
+    /// Stops a Convert or Compress All that's under way; what was half written is removed.
+    func stop() { running?.cancel() }
 
     var kindsPresent: [Kind] { Kind.allCases.filter { k in jobs.contains { $0.kind == k } } }
     var pendingCount: Int { jobs.filter { $0.state == .ready && $0.format != nil }.count }
@@ -1201,20 +1269,22 @@ final class Store: ObservableObject {
     }
 
     func convertAll() async {
+        let cancel = JobCancel()
+        running = cancel
         isConverting = true
-        defer { isConverting = false }
+        defer { isConverting = false; running = nil }
         let work = jobs.filter { $0.state == .ready && $0.format != nil }.map { ($0, $0.url, $0.format!) }
         let options = options
         // A few at a time: images are quick, video is CPU-bound.
         await withTaskGroup(of: Void.self) { group in
             var iterator = work.makeIterator()
             func next() -> Bool {
-                guard let (job, url, format) = iterator.next() else { return false }
+                guard !cancel.isCancelled, let (job, url, format) = iterator.next() else { return false }
                 group.addTask {
                     await MainActor.run { job.state = .working }
                     let result: Job.State
-                    do { result = .done(try await Converter.convert(url, to: format, options: options)) }
-                    catch { result = .failed(error.localizedDescription) }
+                    do { result = .done(try await Converter.$cancel.withValue(cancel) { try await Converter.convert(url, to: format, options: options) }) }
+                    catch { result = cancel.isCancelled ? .ready : .failed(error.localizedDescription) }
                     await MainActor.run {
                         job.state = result
                         if case .done = result { Donation.recordUse() }
@@ -1225,18 +1295,25 @@ final class Store: ObservableObject {
             for _ in 0..<3 { if !next() { break } }
             while await group.next() != nil { _ = next() }
         }
+        if cancel.isCancelled {
+            cancel.removeUnfinished(keeping: jobs.compactMap { if case .done(let url) = $0.state { url } else { nil } })
+            return
+        }
         NSSound(named: "Glass")?.play()
     }
 
     /// Packs every row into one archive.
     func compressAll(as format: Format) async {
+        let cancel = JobCancel()
+        running = cancel
         isConverting = true
-        defer { isConverting = false }
+        defer { isConverting = false; running = nil }
         do {
-            let out = try await Converter.compress(jobs.map(\.url), as: format, options: options)
+            let out = try await Converter.$cancel.withValue(cancel) { try await Converter.compress(jobs.map(\.url), as: format, options: options) }
             NSSound(named: "Glass")?.play()
             NSWorkspace.shared.activateFileViewerSelecting([out])
         } catch {
+            if cancel.isCancelled { cancel.removeUnfinished(keeping: []); return }
             let alert = NSAlert(error: error)
             alert.runModal()
         }
@@ -1393,9 +1470,11 @@ struct ContentView: View {
                 Label(store.options.outputFolder?.lastPathComponent ?? "Same folder", systemImage: "folder")
             }.fixedSize()
             Button {
-                Task { await store.convertAll() }
+                if store.isConverting { store.stop() } else { Task { await store.convertAll() } }
             } label: {
-                if store.isConverting { ProgressView().controlSize(.small).frame(width: 80) }
+                if store.isConverting {
+                    HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Stop") }.frame(minWidth: 80)
+                }
                 else { Text(store.pendingCount > 0 ? "Convert \(store.pendingCount)" : "Convert").frame(minWidth: 80) }
             }
             .buttonStyle(.borderedProminent).tint(accent).controlSize(.large)
@@ -1623,7 +1702,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     @objc func donate() { NSWorkspace.shared.open(Donation.page) }
     @objc func checkForUpdates() { Task { await Updater.check(manual: true) } }
-    @objc func website() { NSWorkspace.shared.open(URL(string: "https://ai.itzkin.com/elconvo.html")!) }
+    @objc func website() { NSWorkspace.shared.open(URL(string: "https://ai.itzkin.com/elconvo")!) }
     @objc func addFiles() { showMainWindow(); Store.shared.add(chooseFiles()) }
     @objc func toggleShelf() { Shelf.shared.enabled.toggle() }
     @objc func toggleLogin() {
@@ -1753,11 +1832,19 @@ enum Entry {
             }
             let urls = rest.map { URL(fileURLWithPath: $0).standardizedFileURL }
             Task { @MainActor in
-                let (outs, errors, notes) = await Ops.perform(op, urls, background: background) { _ in }
+                // ELCONVO_CANCEL_AFTER=seconds presses Cancel partway, to check a stopped job cleans up.
+                let cancel = JobCancel()
+                if let after = ProcessInfo.processInfo.environment["ELCONVO_CANCEL_AFTER"].flatMap(Double.init) {
+                    DispatchQueue.global().asyncAfter(deadline: .now() + after) { cancel.cancel() }
+                }
+                let (outs, errors, notes) = await Converter.$cancel.withValue(cancel) {
+                    await Ops.perform(op, urls, background: background) { _ in }
+                }
+                if cancel.isCancelled { cancel.removeUnfinished(keeping: outs); print("cancelled") }
                 outs.forEach { print($0.path) }
                 notes.forEach { print("found: \($0)") }
-                errors.forEach { FileHandle.standardError.write(Data("error: \($0)\n".utf8)) }
-                exit(errors.isEmpty ? 0 : 1)
+                if !cancel.isCancelled { errors.forEach { FileHandle.standardError.write(Data("error: \($0)\n".utf8)) } }
+                exit(errors.isEmpty || cancel.isCancelled ? 0 : 1)
             }
             RunLoop.main.run()
         }

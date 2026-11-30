@@ -290,7 +290,7 @@ final class Shelf: ObservableObject {
         let hud = JobHUD(title: format.id == "extract" ? verb : "\(verb) to \(Formats.short(format))",
                          total: combine ? 1 : urls.count)
         let options = Store.shared.options
-        Task {
+        Task { await Converter.$cancel.withValue(hud.cancel) {
             var outs: [URL] = [], errors: [String] = []
             if combine {
                 hud.current = "\(urls.count) items"
@@ -298,7 +298,7 @@ final class Shelf: ObservableObject {
                 catch { errors.append(error.localizedDescription) }
                 hud.done = 1
             } else {
-                for url in urls {
+                for url in urls where !hud.cancel.isCancelled {
                     hud.current = url.lastPathComponent
                     let name = url.lastPathComponent
                     let report: @Sendable (String) -> Void = { step in Task { @MainActor in hud.current = "\(name) · \(step)" } }
@@ -308,7 +308,7 @@ final class Shelf: ObservableObject {
                 }
             }
             hud.finish(outs: outs, errors: errors)
-        }
+        } }
     }
 }
 
@@ -594,6 +594,9 @@ final class JobHUD: ObservableObject {
     @Published var errors: [String] = []
     @Published var note: String?
     @Published var finished = false
+    /// Cancel, or closing the card, stops the job.
+    let cancel = JobCancel()
+    @Published var cancelling = false
 
     private var panel: NSPanel!
     private static var open: [JobHUD] = []
@@ -617,12 +620,34 @@ final class JobHUD: ObservableObject {
         panel.setFrameTopLeftPoint(NSPoint(x: v.maxX - 360, y: v.maxY - 16 - CGFloat(Self.open.count) * 140))
         Self.open.append(self)
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: panel, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { Self.open.removeAll { $0 === self } }
+            MainActor.assumeIsolated {
+                if let self, !self.finished { self.stop() }
+                Self.open.removeAll { $0 === self }
+            }
         }
         panel.orderFrontRegardless()
     }
 
+    func stop() {
+        guard !finished, !cancelling else { return }
+        cancelling = true
+        current = "Stopping…"
+        cancel.cancel()
+    }
+
     func finish(outs: [URL], errors: [String], note: String? = nil) {
+        if cancel.isCancelled {
+            // What finished before Cancel stays; whatever was half written goes.
+            cancel.removeUnfinished(keeping: outs)
+            self.outs = outs
+            self.errors = []
+            title = "Cancelled"
+            self.note = outs.isEmpty ? "Nothing was written." : "Kept the \(outs.count) finished before you cancelled."
+            done = total
+            finished = true
+            if outs.isEmpty { Task { try? await Task.sleep(for: .seconds(3)); close() } }
+            return
+        }
         self.outs = outs
         self.errors = errors
         self.note = note
@@ -660,7 +685,11 @@ struct JobHUDView: View {
             }
             if !hud.finished {
                 ProgressView(value: Double(hud.done), total: Double(hud.total)).tint(accent)
-                Text(hud.current).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                HStack {
+                    Text(hud.current).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Button("Cancel") { hud.stop() }.keyboardShortcut(.cancelAction).disabled(hud.cancelling)
+                }
             } else {
                 if let note = hud.note {
                     Text(note).font(.callout).textSelection(.enabled).lineLimit(8).fixedSize(horizontal: false, vertical: true)

@@ -36,7 +36,7 @@ enum Tour {
             await pause(2)
             await wheel(false, then: .convert(Formats.byID("png")!), on: [photo])
             await pause(3.5)
-            JobHUD.notice("Add ⌥ Option for tools", "Compress, resize, remove background, crop, trim…")
+            JobHUD.notice("Add ⌥ Option for tools", "Make smaller, zip, remove background, crop, trim…")
             await pause(2)
             await wheel(true, then: .op(.compress), on: [photo])
             await pause(3.5)

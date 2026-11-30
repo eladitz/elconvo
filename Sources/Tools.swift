@@ -16,13 +16,14 @@ enum Op: String, Identifiable, CaseIterable {
     case trim, snapshot, faster, slower, mute, join
     case normalize, mono, stereo
     case merge, split, rotatePages, organize
-    case info, rename, batchRename, translate
+    case info, rename, batchRename, translate, zip
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .compress: "Compress"
+        case .compress: "Make Smaller"
+        case .zip: "Zip"
         case .fitSize: "Fit Size"
         case .adjust: "Adjust"
         case .markup: "Markup"
@@ -56,6 +57,7 @@ enum Op: String, Identifiable, CaseIterable {
     var symbol: String {
         switch self {
         case .compress: "arrow.down.right.and.arrow.up.left"
+        case .zip: "archivebox"
         case .fitSize: "scalemass"
         case .adjust: "slider.horizontal.3"
         case .markup: "pencil.tip.crop.circle"
@@ -86,7 +88,7 @@ enum Op: String, Identifiable, CaseIterable {
     }
 
     /// Works on all the dropped files together rather than one by one.
-    var combines: Bool { [.collage, .toPDF, .join, .merge, .info, .batchRename].contains(self) }
+    var combines: Bool { [.collage, .toPDF, .join, .merge, .info, .batchRename, .zip].contains(self) }
     /// Opens a window instead of running straight away.
     var interactive: Bool { [.crop, .adjust, .markup, .trim, .snapshot, .metadata, .organize, .info, .rename, .batchRename, .translate].contains(self) }
     /// Editors that work on one file at a time; left off the wheel when several files are dragged.
@@ -106,6 +108,7 @@ enum Op: String, Identifiable, CaseIterable {
         if multi { ops.removeAll { $0.singleFile || $0 == .readQR } }
         // Several items, folders or a mix: the size breakdown is the useful tool.
         if multi || ops.isEmpty { ops.insert(.info, at: 0) }
+        if kind != .archive { ops.append(.zip) }   // packs the files as they are: nothing re-encoded, nothing lost
         ops.append(multi ? .batchRename : .rename)   // any kind of file or folder
         return ops
     }
@@ -118,9 +121,11 @@ enum Ops {
     static func run(_ op: Op, _ urls: [URL], hud: JobHUD, target: Int64? = nil, background: VideoBackground? = nil) async {
         // Long jobs (video) report their own steps, e.g. "frame 120 of 900".
         let step: @Sendable (String) -> Void = { text in Task { @MainActor in hud.current = text } }
-        let (outs, errors, notes) = await Converter.$report.withValue(step) {
-            await perform(op, urls, target: target, background: background) { name in
-                if let name { hud.current = name } else { hud.done += 1 }
+        let (outs, errors, notes) = await Converter.$cancel.withValue(hud.cancel) {
+            await Converter.$report.withValue(step) {
+                await perform(op, urls, target: target, background: background) { name in
+                    if let name { hud.current = name } else { hud.done += 1 }
+                }
             }
         }
         report(op, urls, outs: outs, errors: errors, notes: notes, hud: hud)
@@ -139,11 +144,13 @@ enum Ops {
                 case .toPDF: outs.append(try await imagesToPDF(urls))
                 case .join: outs.append(try await join(urls))
                 case .merge: outs.append(try await mergePDFs(urls))
+                case .zip: outs.append(try await Converter.compress(urls, as: Formats.archiveOut[0], options: Store.shared.options))
                 default: break
                 }
             } catch { errors.append(error.localizedDescription) }
         } else {
             for url in urls {
+                if Converter.cancel?.isCancelled == true { break }
                 progress(url.lastPathComponent)
                 do {
                     switch op {
@@ -183,7 +190,7 @@ enum Ops {
                 NSPasteboard.general.setString(notes.joined(separator: "\n"), forType: .string)
                 note = notes.joined(separator: "\n") + "\n\nCopied to the clipboard."
             }
-        } else if op == .compress || op == .fitSize, !outs.isEmpty {
+        } else if op == .compress || op == .fitSize, !outs.isEmpty, !hud.cancel.isCancelled {
             let before = urls.reduce(0) { $0 + fileSize($1) }, after = outs.reduce(0) { $0 + fileSize($1) }
             let saved = before > 0 ? Int((1 - Double(after) / Double(before)) * 100) : 0
             hud.title = "Compressed \(bytes(Int64(before))) → \(bytes(Int64(after))) (−\(saved)%)"
@@ -290,7 +297,12 @@ enum Ops {
         if keepPitch { session.audioTimePitchAlgorithm = .spectral }
         if let videoComposition { session.videoComposition = videoComposition }
         if let metadata { session.metadata = metadata }
+        let cancel = Converter.cancel
+        nonisolated(unsafe) let exporting = session
+        let stop = cancel?.onCancel { exporting.cancelExport() }
+        defer { stop.map { cancel?.forget($0) } }
         await session.export()
+        try cancel?.check()
         if let error = session.error { throw error }
         guard session.status == .completed else { throw ConvertError("The export didn't finish.") }
     }
@@ -872,7 +884,7 @@ enum Editors {
         alert.informativeText = "Elingo is a free companion app: fill in and sign a PDF in any language while a mirrored copy shows it translated into yours. It needs macOS 26 or later."
         alert.addButton(withTitle: "Get Elingo")
         alert.addButton(withTitle: "Cancel")
-        if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(URL(string: "https://ai.itzkin.com/elingo.html")!) }
+        if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(URL(string: "https://ai.itzkin.com/elingo")!) }
     }
 
     static func openBatchRename(_ urls: [URL]) {

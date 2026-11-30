@@ -10,7 +10,7 @@ BUILD=${BUILD:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}   # must grow
 FLAGS=()
 [[ $MODE != direct ]] && FLAGS=(-D APPSTORE)
 cd "$(dirname "$0")"
-VERSION=1.0.9
+VERSION=1.1.0
 APP=build/Elconvo.app
 rm -rf "$APP" build/Elconvo.iconset
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
