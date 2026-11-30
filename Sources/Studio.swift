@@ -808,7 +808,7 @@ extension Ops {
 // MARK: - 3D models
 
 extension Kind {
-    static let modelExtensions: Set<String> = ["obj", "stl", "ply", "3mf", "usdz", "usd", "usda", "usdc", "abc"]
+    static let modelExtensions: Set<String> = ["obj", "stl", "ply", "3mf", "glb", "gltf", "usdz", "usd", "usda", "usdc", "abc"]
 }
 
 enum Models3D {
@@ -824,8 +824,13 @@ enum Models3D {
     ]
 
     static func convert(_ input: URL, to out: URL, formatID: String) throws {
-        let tris = try load(input)
+        var tris = try load(input)
         guard !tris.isEmpty else { throw ConvertError("No triangles found in this model.") }
+        // glTF is Y-up; printing formats are Z-up, so stand the model on the bed the way it was authored.
+        if ["glb", "gltf"].contains(input.pathExtension.lowercased()), ["stl", "3mf"].contains(formatID) {
+            func up(_ v: SIMD3<Float>) -> SIMD3<Float> { SIMD3(v.x, -v.z, v.y) }
+            tris = tris.map { Triangle(a: up($0.a), b: up($0.b), c: up($0.c)) }
+        }
         switch formatID {
         case "stl": try writeSTL(tris, to: out)
         case "obj": try writeOBJ(tris, to: out)
@@ -839,6 +844,7 @@ enum Models3D {
 
     static func load(_ url: URL) throws -> [Triangle] {
         if url.pathExtension.lowercased() == "3mf" { return try read3MF(url) }
+        if ["glb", "gltf"].contains(url.pathExtension.lowercased()) { return try GLTF.triangles(url) }
         guard MDLAsset.canImportFileExtension(url.pathExtension.lowercased()) else {
             throw ConvertError("macOS can't read .\(url.pathExtension) models.")
         }
@@ -914,6 +920,138 @@ enum Models3D {
                 triangles.append(Triangle(a: vertices[i], b: vertices[j], c: vertices[k]))
             default: break
             }
+        }
+    }
+
+    /// glTF 2.0 (.glb, or .gltf with embedded or neighbouring buffers): every triangle mesh in the
+    /// default scene, with node transforms applied. Geometry only; materials and textures are dropped.
+    enum GLTF {
+        static func triangles(_ url: URL) throws -> [Triangle] {
+            let raw = try Data(contentsOf: url)
+            var jsonData = raw
+            var glbBin: Data?
+            if raw.count >= 12, raw.prefix(4) == Data("glTF".utf8) {
+                jsonData = Data(); var at = 12
+                while at + 8 <= raw.count {
+                    let length = Int(u32(raw, at)), type = u32(raw, at + 4)
+                    let start = at + 8, end = min(start + length, raw.count)
+                    if type == 0x4E4F_534A { jsonData = raw.subdata(in: start..<end) }
+                    else if type == 0x004E_4942 { glbBin = raw.subdata(in: start..<end) }
+                    at = start + length
+                }
+            }
+            guard let doc = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+                throw ConvertError("This isn't a readable glTF file.")
+            }
+            let required = doc["extensionsRequired"] as? [String] ?? []
+            if let squeezed = required.first(where: { $0.contains("draco") || $0.contains("meshopt") }) {
+                throw ConvertError("This model is compressed with \(squeezed), which Elconvo can't unpack yet. Export it again without mesh compression.")
+            }
+            let buffers: [Data] = try (doc["buffers"] as? [[String: Any]] ?? []).map { b in
+                guard let uri = b["uri"] as? String else { return glbBin ?? Data() }
+                if uri.hasPrefix("data:"), let comma = uri.firstIndex(of: ",") {
+                    return Data(base64Encoded: String(uri[uri.index(after: comma)...])) ?? Data()
+                }
+                let file = url.deletingLastPathComponent().appendingPathComponent(uri.removingPercentEncoding ?? uri)
+                guard let d = try? Data(contentsOf: file) else {
+                    throw ConvertError("This .gltf keeps its geometry in \(uri), which Elconvo couldn't open. Convert the .glb version, or put \(uri) next to it.")
+                }
+                return d
+            }
+            let views = doc["bufferViews"] as? [[String: Any]] ?? []
+            let accessors = doc["accessors"] as? [[String: Any]] ?? []
+            let meshes = doc["meshes"] as? [[String: Any]] ?? []
+            let nodes = doc["nodes"] as? [[String: Any]] ?? []
+
+            /// Reads accessor `i` as rows of `width` floats (integers as plain numbers, normalised ones scaled to 0…1 / -1…1).
+            func read(_ i: Int, width: Int) -> [[Float]] {
+                guard i < accessors.count else { return [] }
+                let a = accessors[i]
+                guard let vi = a["bufferView"] as? Int, vi < views.count else { return [] }
+                let v = views[vi]
+                guard let bi = v["buffer"] as? Int, bi < buffers.count else { return [] }
+                let buf = buffers[bi]
+                let comp = a["componentType"] as? Int ?? 5126, count = a["count"] as? Int ?? 0
+                let normalized = a["normalized"] as? Bool ?? false
+                let size = [5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4][comp] ?? 4
+                let stride = (v["byteStride"] as? Int).flatMap { $0 > 0 ? $0 : nil } ?? size * width
+                let base = (v["byteOffset"] as? Int ?? 0) + (a["byteOffset"] as? Int ?? 0)
+                guard count > 0, base + stride * (count - 1) + size * width <= buf.count else { return [] }
+                return buf.withUnsafeBytes { p in
+                    (0..<count).map { row in
+                        (0..<width).map { col -> Float in
+                            let o = base + row * stride + col * size
+                            switch comp {
+                            case 5120: let x = Float(p.load(fromByteOffset: o, as: Int8.self)); return normalized ? max(x / 127, -1) : x
+                            case 5121: let x = Float(p.load(fromByteOffset: o, as: UInt8.self)); return normalized ? x / 255 : x
+                            case 5122: let x = Float(p.loadUnaligned(fromByteOffset: o, as: Int16.self)); return normalized ? max(x / 32767, -1) : x
+                            case 5123: let x = Float(p.loadUnaligned(fromByteOffset: o, as: UInt16.self)); return normalized ? x / 65535 : x
+                            case 5125: return Float(p.loadUnaligned(fromByteOffset: o, as: UInt32.self))
+                            default: return p.loadUnaligned(fromByteOffset: o, as: Float.self)
+                            }
+                        }
+                    }
+                }
+            }
+            func indices(_ i: Int) -> [Int] {
+                guard i < accessors.count, let vi = accessors[i]["bufferView"] as? Int, vi < views.count else { return [] }
+                return read(i, width: 1).map { Int($0[0]) }   // UInt32 indices above 2^24 are beyond any mesh we'd load
+            }
+
+            var tris: [Triangle] = []
+            func add(mesh m: Int, _ world: simd_float4x4) {
+                guard m < meshes.count else { return }
+                for prim in meshes[m]["primitives"] as? [[String: Any]] ?? [] {
+                    let mode = prim["mode"] as? Int ?? 4
+                    guard [4, 5, 6].contains(mode),
+                          let pos = (prim["attributes"] as? [String: Any])?["POSITION"] as? Int else { continue }
+                    let pts = read(pos, width: 3).map { r -> SIMD3<Float> in
+                        let w = world * SIMD4<Float>(r[0], r[1], r[2], 1); return SIMD3(w.x, w.y, w.z)
+                    }
+                    let idx = (prim["indices"] as? Int).map(indices) ?? Array(pts.indices)
+                    func tri(_ i: Int, _ j: Int, _ k: Int) {
+                        guard max(idx[i], idx[j], idx[k]) < pts.count else { return }
+                        tris.append(Triangle(a: pts[idx[i]], b: pts[idx[j]], c: pts[idx[k]]))
+                    }
+                    switch mode {
+                    case 5: for t in 0..<max(idx.count - 2, 0) { t % 2 == 0 ? tri(t, t + 1, t + 2) : tri(t + 1, t, t + 2) }
+                    case 6: for t in 1..<max(idx.count - 1, 1) { tri(0, t, t + 1) }
+                    default: for t in stride(from: 0, to: idx.count - 2, by: 3) { tri(t, t + 1, t + 2) }
+                    }
+                }
+            }
+            func local(_ n: [String: Any]) -> simd_float4x4 {
+                if let m = n["matrix"] as? [Double], m.count == 16 {
+                    let f = m.map(Float.init)
+                    return simd_float4x4(columns: (SIMD4(f[0], f[1], f[2], f[3]), SIMD4(f[4], f[5], f[6], f[7]),
+                                                   SIMD4(f[8], f[9], f[10], f[11]), SIMD4(f[12], f[13], f[14], f[15])))
+                }
+                let t = (n["translation"] as? [Double] ?? [0, 0, 0]).map(Float.init)
+                let r = (n["rotation"] as? [Double] ?? [0, 0, 0, 1]).map(Float.init)
+                let s = (n["scale"] as? [Double] ?? [1, 1, 1]).map(Float.init)
+                var m = simd_float4x4(simd_quatf(ix: r[0], iy: r[1], iz: r[2], r: r[3]))
+                m.columns.0 *= s[0]; m.columns.1 *= s[1]; m.columns.2 *= s[2]
+                m.columns.3 = SIMD4(t[0], t[1], t[2], 1)
+                return m
+            }
+            func walk(_ i: Int, _ parent: simd_float4x4, depth: Int) {
+                guard i < nodes.count, depth < 64 else { return }
+                let world = parent * local(nodes[i])
+                if let m = nodes[i]["mesh"] as? Int { add(mesh: m, world) }
+                for c in nodes[i]["children"] as? [Int] ?? [] { walk(c, world, depth: depth + 1) }
+            }
+            let scenes = doc["scenes"] as? [[String: Any]] ?? []
+            let roots = scenes.isEmpty ? nil : scenes[min(doc["scene"] as? Int ?? 0, scenes.count - 1)]["nodes"] as? [Int]
+            if let roots {
+                for r in roots { walk(r, matrix_identity_float4x4, depth: 0) }
+            } else {
+                for m in meshes.indices { add(mesh: m, matrix_identity_float4x4) }
+            }
+            return tris
+        }
+
+        static func u32(_ d: Data, _ at: Int) -> UInt32 {
+            d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: at, as: UInt32.self) }
         }
     }
 

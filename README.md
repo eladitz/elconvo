@@ -7,7 +7,7 @@ Hold ⇧ while dragging a file and a wheel of formats opens around your pointer.
 
 <p align="center">
   <a href="https://github.com/eladitz/elconvo/releases/latest/download/Elconvo.dmg"><b>Download for Mac</b></a> ·
-  <a href="https://ai.itzkin.com/elconvo.html">Website</a> ·
+  <a href="https://ai.itzkin.com/elconvo">Website</a> ·
   <a href="https://ko-fi.com/eladitzkin">Support on Ko-fi ☕</a>
 </p>
 
@@ -42,7 +42,7 @@ Elconvo lives in the menu bar and offers to start at login, so the wheel is alwa
 | **Video** (MP4, MOV, M4V, MKV, WebM, AVI…) | MP4, MOV (H.264 or HEVC), M4V, WebM, MKV, AVI, WMV, FLV, MPG, 3GP, 3G2, animated GIF, audio only |
 | **Documents** (Word, RTF, HTML, Markdown, ODT, text) | PDF, DOCX, DOC, ODT, RTF, HTML, plain text, web archive |
 | **PDF** (and Illustrator `.ai`) | Word (keeps headings, lists and **real tables**), images per page, text, RTF. Scanned pages are read with on-device OCR. |
-| **3D models** (OBJ, STL, PLY, 3MF, USDZ, USD, Alembic) | STL, 3MF, OBJ, PLY, USDZ, USDA |
+| **3D models** (OBJ, STL, PLY, 3MF, GLB, glTF, USDZ, USD, Alembic) | STL, 3MF, OBJ, PLY, USDZ, USDA |
 | **Subtitles** | SRT ↔ WebVTT, plain text |
 | **Spreadsheets** | Excel (XLSX, XLSM), OpenDocument (ODS), and old Excel (XLS) or Apple Numbers files via the Numbers app → CSV, TSV, JSON, HTML table, PDF, XLSX. A workbook with several sheets becomes a folder with one file per sheet; dates stay dates |
 | **Data** | JSON ↔ CSV ↔ TSV ↔ Property list, and any of them → XLSX |
