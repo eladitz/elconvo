@@ -42,7 +42,7 @@ Elconvo lives in the menu bar and offers to start at login, so the wheel is alwa
 | **Video** (MP4, MOV, M4V, MKV, WebM, AVI…) | MP4, MOV (H.264 or HEVC), M4V, WebM, MKV, AVI, WMV, FLV, MPG, 3GP, 3G2, animated GIF, audio only |
 | **Documents** (Word, RTF, HTML, Markdown, ODT, text) | PDF, DOCX, DOC, ODT, RTF, HTML, plain text, web archive |
 | **PDF** (and Illustrator `.ai`) | Word (keeps headings, lists and **real tables**), images per page, text, RTF. Scanned pages are read with on-device OCR. |
-| **3D models** (OBJ, STL, PLY, 3MF, GLB, glTF, USDZ, USD, Alembic) | STL, 3MF, OBJ, PLY, USDZ, USDA |
+| **3D models** (OBJ, STL, PLY, 3MF, GLB/glTF including Draco-compressed, STEP CAD files, USDZ, USD, Alembic) | STL, 3MF, OBJ, PLY, USDZ, USDA. STEP is meshed in millimetres; the Quality setting picks how finely curves are cut (Small = draft, Maximum = fine) |
 | **Subtitles** | SRT ↔ WebVTT, plain text |
 | **Spreadsheets** | Excel (XLSX, XLSM), OpenDocument (ODS), and old Excel (XLS) or Apple Numbers files via the Numbers app → CSV, TSV, JSON, HTML table, PDF, XLSX. A workbook with several sheets becomes a folder with one file per sheet; dates stay dates |
 | **Data** | JSON ↔ CSV ↔ TSV ↔ Property list, and any of them → XLSX |

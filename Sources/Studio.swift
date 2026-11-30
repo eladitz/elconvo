@@ -808,7 +808,7 @@ extension Ops {
 // MARK: - 3D models
 
 extension Kind {
-    static let modelExtensions: Set<String> = ["obj", "stl", "ply", "3mf", "glb", "gltf", "usdz", "usd", "usda", "usdc", "abc"]
+    static let modelExtensions: Set<String> = ["obj", "stl", "ply", "3mf", "glb", "gltf", "stp", "step", "usdz", "usd", "usda", "usdc", "abc"]
 }
 
 enum Models3D {
@@ -823,8 +823,9 @@ enum Models3D {
         .init(id: "usda", ext: "usda", label: "USDA"),
     ]
 
-    static func convert(_ input: URL, to out: URL, formatID: String) throws {
-        var tris = try load(input)
+    /// `quality` only matters for STEP: how closely the triangles follow the CAD file's curved surfaces.
+    static func convert(_ input: URL, to out: URL, formatID: String, quality: Quality = .high) throws {
+        var tris = try load(input, quality: quality)
         guard !tris.isEmpty else { throw ConvertError("No triangles found in this model.") }
         // glTF is Y-up; printing formats are Z-up, so stand the model on the bed the way it was authored.
         if ["glb", "gltf"].contains(input.pathExtension.lowercased()), ["stl", "3mf"].contains(formatID) {
@@ -842,8 +843,9 @@ enum Models3D {
 
     // MARK: Reading
 
-    static func load(_ url: URL) throws -> [Triangle] {
+    static func load(_ url: URL, quality: Quality = .high) throws -> [Triangle] {
         if url.pathExtension.lowercased() == "3mf" { return try read3MF(url) }
+        if ["stp", "step"].contains(url.pathExtension.lowercased()) { return try readSTEP(url, quality: quality) }
         if ["glb", "gltf"].contains(url.pathExtension.lowercased()) { return try GLTF.triangles(url) }
         guard MDLAsset.canImportFileExtension(url.pathExtension.lowercased()) else {
             throw ConvertError("macOS can't read .\(url.pathExtension) models.")
@@ -884,6 +886,41 @@ enum Models3D {
             }
         }
         return tris
+    }
+
+    /// The bundled helper (OpenCASCADE + Draco), for the two 3D formats Swift can't decode alone.
+    static func meshHelper() throws -> String {
+        guard let path = Tools.bundled("elconvo-mesh") else { throw ConvertError("This copy of Elconvo is missing its 3D helper. Download it again from ai.itzkin.com/elconvo.") }
+        return path
+    }
+
+    /// Runs the helper; its errors are already plain sentences, so they're passed on without its name.
+    static func runHelper(_ args: [String]) throws {
+        do { try Converter.runSync(try meshHelper(), args) } catch let e as ConvertError {
+            throw ConvertError(e.message.replacingOccurrences(of: "elconvo-mesh: ", with: ""))
+        }
+    }
+
+    /// STEP is exact CAD geometry; the helper cuts it into triangles (in millimetres) and hands back an STL.
+    static func readSTEP(_ url: URL, quality: Quality) throws -> [Triangle] {
+        let detail = [.small: "draft", .balanced: "normal", .high: "normal", .maximum: "fine"][quality] ?? "normal"
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("elconvo-step-\(UUID().uuidString).stl")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        try runHelper(["step", url.path, temp.path, detail])
+        return try readBinarySTL(temp)
+    }
+
+    static func readBinarySTL(_ url: URL) throws -> [Triangle] {
+        let d = try Data(contentsOf: url)
+        guard d.count >= 84 else { throw ConvertError("The converted model came back empty.") }
+        return d.withUnsafeBytes { p in
+            let n = min(Int(p.loadUnaligned(fromByteOffset: 80, as: UInt32.self)), (d.count - 84) / 50)
+            func v(_ o: Int) -> SIMD3<Float> {
+                SIMD3(p.loadUnaligned(fromByteOffset: o, as: Float.self), p.loadUnaligned(fromByteOffset: o + 4, as: Float.self),
+                      p.loadUnaligned(fromByteOffset: o + 8, as: Float.self))
+            }
+            return (0..<n).map { i in let o = 84 + i * 50 + 12; return Triangle(a: v(o), b: v(o + 12), c: v(o + 24)) }
+        }
     }
 
     /// 3MF is a zip of XML; this reads every mesh in every model part (geometry only, no colours).
@@ -944,7 +981,7 @@ enum Models3D {
                 throw ConvertError("This isn't a readable glTF file.")
             }
             let required = doc["extensionsRequired"] as? [String] ?? []
-            if let squeezed = required.first(where: { $0.contains("draco") || $0.contains("meshopt") }) {
+            if let squeezed = required.first(where: { $0.contains("meshopt") }) {
                 throw ConvertError("This model is compressed with \(squeezed), which Elconvo can't unpack yet. Export it again without mesh compression.")
             }
             let buffers: [Data] = try (doc["buffers"] as? [[String: Any]] ?? []).map { b in
@@ -998,11 +1035,50 @@ enum Models3D {
                 return read(i, width: 1).map { Int($0[0]) }   // UInt32 indices above 2^24 are beyond any mesh we'd load
             }
 
+            /// A Draco-compressed primitive: its bytes go to the helper, which hands back points and triangles.
+            func decodeDraco(_ ext: [String: Any]) throws -> ([SIMD3<Float>], [Int])? {
+                guard let vi = ext["bufferView"] as? Int, vi < views.count,
+                      let bi = views[vi]["buffer"] as? Int, bi < buffers.count else { return nil }
+                let start = views[vi]["byteOffset"] as? Int ?? 0, length = views[vi]["byteLength"] as? Int ?? 0
+                guard start + length <= buffers[bi].count else { return nil }
+                let positionID = (ext["attributes"] as? [String: Any])?["POSITION"] as? Int ?? -1
+                let fm = FileManager.default, id = UUID().uuidString
+                let input = fm.temporaryDirectory.appendingPathComponent("elconvo-\(id).drc")
+                let output = fm.temporaryDirectory.appendingPathComponent("elconvo-\(id).bin")
+                defer { try? fm.removeItem(at: input); try? fm.removeItem(at: output) }
+                try buffers[bi].subdata(in: start..<start + length).write(to: input)
+                try runHelper(["draco", input.path, output.path, String(positionID)])
+                let d = try Data(contentsOf: output)
+                return d.withUnsafeBytes { p in
+                    guard d.count >= 8 else { return nil }
+                    let nv = Int(p.loadUnaligned(as: UInt32.self))
+                    guard d.count >= 4 + nv * 12 + 4 else { return nil }
+                    let pts = (0..<nv).map { i -> SIMD3<Float> in
+                        let o = 4 + i * 12
+                        return SIMD3(p.loadUnaligned(fromByteOffset: o, as: Float.self), p.loadUnaligned(fromByteOffset: o + 4, as: Float.self),
+                                     p.loadUnaligned(fromByteOffset: o + 8, as: Float.self))
+                    }
+                    let base = 4 + nv * 12, nf = Int(p.loadUnaligned(fromByteOffset: base, as: UInt32.self))
+                    guard d.count >= base + 4 + nf * 12 else { return nil }
+                    let idx = (0..<nf * 3).map { Int(p.loadUnaligned(fromByteOffset: base + 4 + $0 * 4, as: UInt32.self)) }
+                    return (pts, idx)
+                }
+            }
+
             var tris: [Triangle] = []
-            func add(mesh m: Int, _ world: simd_float4x4) {
+            func add(mesh m: Int, _ world: simd_float4x4) throws {
                 guard m < meshes.count else { return }
                 for prim in meshes[m]["primitives"] as? [[String: Any]] ?? [] {
                     let mode = prim["mode"] as? Int ?? 4
+                    if let draco = (prim["extensions"] as? [String: Any])?["KHR_draco_mesh_compression"] as? [String: Any] {
+                        if let (pts, idx) = try decodeDraco(draco) {
+                            for t in stride(from: 0, to: idx.count - 2, by: 3) where max(idx[t], idx[t + 1], idx[t + 2]) < pts.count {
+                                func w(_ p: SIMD3<Float>) -> SIMD3<Float> { let v = world * SIMD4<Float>(p, 1); return SIMD3(v.x, v.y, v.z) }
+                                tris.append(Triangle(a: w(pts[idx[t]]), b: w(pts[idx[t + 1]]), c: w(pts[idx[t + 2]])))
+                            }
+                        }
+                        continue
+                    }
                     guard [4, 5, 6].contains(mode),
                           let pos = (prim["attributes"] as? [String: Any])?["POSITION"] as? Int else { continue }
                     let pts = read(pos, width: 3).map { r -> SIMD3<Float> in
@@ -1034,18 +1110,18 @@ enum Models3D {
                 m.columns.3 = SIMD4(t[0], t[1], t[2], 1)
                 return m
             }
-            func walk(_ i: Int, _ parent: simd_float4x4, depth: Int) {
+            func walk(_ i: Int, _ parent: simd_float4x4, depth: Int) throws {
                 guard i < nodes.count, depth < 64 else { return }
                 let world = parent * local(nodes[i])
-                if let m = nodes[i]["mesh"] as? Int { add(mesh: m, world) }
-                for c in nodes[i]["children"] as? [Int] ?? [] { walk(c, world, depth: depth + 1) }
+                if let m = nodes[i]["mesh"] as? Int { try add(mesh: m, world) }
+                for c in nodes[i]["children"] as? [Int] ?? [] { try walk(c, world, depth: depth + 1) }
             }
             let scenes = doc["scenes"] as? [[String: Any]] ?? []
             let roots = scenes.isEmpty ? nil : scenes[min(doc["scene"] as? Int ?? 0, scenes.count - 1)]["nodes"] as? [Int]
             if let roots {
-                for r in roots { walk(r, matrix_identity_float4x4, depth: 0) }
+                for r in roots { try walk(r, matrix_identity_float4x4, depth: 0) }
             } else {
-                for m in meshes.indices { add(mesh: m, matrix_identity_float4x4) }
+                for m in meshes.indices { try add(mesh: m, matrix_identity_float4x4) }
             }
             return tris
         }

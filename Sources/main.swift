@@ -416,7 +416,7 @@ enum Converter {
         case .subtitle:
             try subtitles(input, to: out, formatID: format.id)
         case .model3d:
-            try Models3D.convert(input, to: out, formatID: format.id)
+            try Models3D.convert(input, to: out, formatID: format.id, quality: options.quality)
         case .archive, .folder, .unknown:
             throw ConvertError("Elconvo can only archive this item.")
         }

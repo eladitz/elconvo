@@ -10,7 +10,7 @@ BUILD=${BUILD:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}   # must grow
 FLAGS=()
 [[ $MODE != direct ]] && FLAGS=(-D APPSTORE)
 cd "$(dirname "$0")"
-VERSION=1.1.0
+VERSION=1.2.0
 APP=build/Elconvo.app
 rm -rf "$APP" build/Elconvo.iconset
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -81,6 +81,14 @@ if [[ $MODE != direct ]]; then
     else
         echo "Note: vendor/bin has no ffmpeg/cwebp yet (run vendor/build-helpers.sh); building without them."
     fi
+fi
+# Every build carries the 3D helper (STEP, Draco-compressed GLB); vendor/build-mesh.sh makes it.
+if [[ -x vendor/bin/elconvo-mesh ]]; then
+    mkdir -p "$APP/Contents/Helpers" "$APP/Contents/Resources/Licenses"
+    cp vendor/bin/elconvo-mesh "$APP/Contents/Helpers/"
+    cp vendor/licenses/opencascade-* vendor/licenses/draco-* "$APP/Contents/Resources/Licenses/" 2>/dev/null || true
+else
+    echo "Note: vendor/bin has no elconvo-mesh yet (run vendor/build-mesh.sh); STEP and compressed GLB won't open."
 fi
 ./sign.sh "$APP" "$MODE"
 echo "Built $APP ($MODE)"
